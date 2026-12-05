@@ -1,8 +1,8 @@
 // @ts-check
 // 問題を解く画面（S03・S04）
-//   練習：1 問ずつ、選んだらすぐ正解と解説
+//   練習：1 問ずつ、選んだらすぐ正解と解説。答えたら選択肢に幕がかかり、幕のどこを押しても次の問題へ
 //   本番形式：1 回分 35 問・60 分。答えは最後まで出さず、採点して結果へ。途中は localStorage の jp:active に残す
-//   見直し：結果から、自分の答えと正解・解説を 1 問ずつ
+//   見直し：結果から、自分の答えと正解・解説を 1 問ずつ（選択肢の幕を押すと次の問題へ）
 
 import { h, byId, icon, mmss, isTypingTarget, shortDate } from './dom.js';
 import { openDialog } from './dialog.js';
@@ -37,6 +37,10 @@ let timerId = 0;
 let resultBack = 'home';
 /** @type {{ choices?: HTMLElement, feedback?: HTMLElement, bar?: HTMLElement, timer?: HTMLElement, flag?: HTMLElement }} */
 let els = {};
+/** 幕が出てから、指やマウスで押して次へ進めるようになるまでの時間（ms）。指が 2 回当たって、結果を見ないまま進んだり 1 問とばしたりしないように */
+const NEXT_GUARD_MS = 400;
+/** 幕を出した時刻（performance.now） */
+let veilAt = 0;
 
 /** @param {unknown} e */
 const msg = (e) => (e instanceof Error ? e.message : String(e));
@@ -219,11 +223,27 @@ function contextView(group, q) {
   return [h('div', { class: `q-text${group.no === 6 ? ' story' : ''}` }, ...blocks(ctx))];
 }
 
-/** @param {import('../bank.js').Question} q */
+/**
+ * 選択肢の欄。答えが出ているとき（練習で答えたあと・見直し）は、上に半透明の幕をかけて、幕のどこを押しても次の問題へ
+ * （2026-12-05 ユーザーの希望。単語カードのクイズと同じ動き）。本番形式は採点まで選び直せるので、幕は出さない。
+ * 幕そのものを 1 つのボタンにして、キーボード（Enter・Space）と読み上げでも使えるようにする。
+ * ラベルは選択肢の下に出す（選択肢の文が長いので、単語カードのようにまん中に置くと文が隠れる）
+ * @param {import('../bank.js').Question} q
+ */
 function choicesView(q) {
   const r = /** @type {Run} */ (run);
   const chosen = r.answers[q.id] ?? null;
   const reveal = r.kind === 'review' || (r.kind === 'practice' && chosen != null);
+  const group = choiceButtons(q, chosen, reveal);
+  if (!reveal) return h('div', { class: 'choice-area' }, group);
+  veilAt = performance.now();
+  const step = nextStep();
+  return h('div', { class: 'choice-area has-veil' }, group,
+    h('button', { type: 'button', class: 'veil', onclick: onVeilClick }, h('span', { class: 'veil-label' }, step.last ? step.label : '次の問題へ')));
+}
+
+/** @param {import('../bank.js').Question} q @param {string|null} chosen @param {boolean} reveal */
+function choiceButtons(q, chosen, reveal) {
   const kOnly = !!q.choiceFig;
   const head = q.table?.head ?? [];
   const items = q.table
@@ -265,23 +285,27 @@ function feedbackView({ q }) {
     q.explanation ? h('p', { class: 'note', text: 'Claude が書いた解説です（公式の解説ではありません）。' }) : null);
 }
 
+/**
+ * 「次へ」で動くこと（下の帯のボタンと、選択肢の幕で同じ）。最後の問題では、本番は採点へ・練習はおわる・見直しは結果へ
+ * @returns {{ last: boolean, label: string, fn: () => void }}
+ */
+function nextStep() {
+  const r = /** @type {Run} */ (run);
+  if (r.i < r.qids.length - 1) return { last: false, label: '次へ →', fn: () => go(r.i + 1) };
+  if (r.kind === 'exam') return { last: true, label: '採点へ', fn: () => { confirmFinish(); } };
+  if (r.kind === 'practice') return { last: true, label: 'おわる', fn: () => { endPractice(); } };
+  return { last: true, label: '結果へ', fn: () => showResult(r.sessionId ?? '') };
+}
+
 function runBar() {
   const r = /** @type {Run} */ (run);
-  const last = r.i >= r.qids.length - 1;
   const answeredHere = r.answers[r.qids[r.i]] != null;
   const prev = h('button', { type: 'button', class: 'btn', disabled: r.i === 0, 'aria-keyshortcuts': 'ArrowLeft', onclick: () => go(r.i - 1) }, '← 前');
   const grid = h('button', { type: 'button', class: 'btn btn-grid', 'aria-label': '問題の一覧', title: '問題の一覧', onclick: openGrid }, icon('grid', 20));
-  let label = '次へ →';
-  let primary = r.kind === 'practice' && answeredHere;
-  /** @type {() => void} */
-  let fn = () => go(r.i + 1);
-  if (last) {
-    primary = true;
-    if (r.kind === 'exam') { label = '採点へ'; fn = () => { confirmFinish(); }; }
-    else if (r.kind === 'practice') { label = 'おわる'; fn = () => { endPractice(); }; }
-    else { label = '結果へ'; fn = () => showResult(r.sessionId ?? ''); }
-  }
-  const next = h('button', { type: 'button', class: `btn${primary ? ' btn-primary' : ''}`, 'aria-keyshortcuts': 'ArrowRight', onclick: fn }, label);
+  const step = nextStep();
+  const primary = step.last || (r.kind === 'practice' && answeredHere);
+  // → キーで進めるのは最後の問題の前まで（最後の問題では → キーは何もしない）
+  const next = h('button', { type: 'button', class: `btn${primary ? ' btn-primary' : ''}`, 'aria-keyshortcuts': step.last ? null : 'ArrowRight', onclick: step.fn }, step.label);
   return h('div', { class: 'run-bar' }, h('div', { class: 'run-bar-inner' }, prev, grid, next));
 }
 
@@ -293,6 +317,18 @@ function go(i) {
   run.i = Math.max(0, Math.min(run.qids.length - 1, i));
   saveActive();
   draw();
+}
+
+/**
+ * 選択肢の幕を押したとき：下の帯の「次へ」と同じ。指やマウスで押したとき（detail が 1 以上）は、幕が出てから 0.4 秒は進まない
+ * （答えをタップした指が 2 回当たって結果を見ないまま進んだり、見直しで次の問題の幕まで押して 1 問とばしたりしないように。
+ *   キーボードの Enter・Space はすぐ進む）
+ * @param {MouseEvent} e
+ */
+function onVeilClick(e) {
+  if (!run) return;
+  if (e.detail > 0 && performance.now() - veilAt < NEXT_GUARD_MS) return;
+  nextStep().fn();
 }
 
 /** @param {string} k */

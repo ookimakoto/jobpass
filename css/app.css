@@ -201,6 +201,20 @@ body.running .app-header { display: none; }
 .choices-k-only { grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); }
 .choices-k-only .choice { grid-template-columns: 1fr; justify-items: center; }
 
+/* 答えが出たあと（練習で答えたあと・見直し）に選択肢を覆う半透明の幕（1 つのボタン）。どこを押しても次の問題へ（単語カードと同じ）。
+   ラベルは選択肢の下に空けた所に出す（選択肢の文が長いので、まん中に置くと文が隠れる） */
+.choice-area { position: relative; }
+.choice-area.has-veil { padding-bottom: calc(var(--tap-target-min) + var(--space-3)); }
+.veil { position: absolute; inset: calc(-1 * var(--space-2)); display: grid; place-items: end center; padding: 0 0 var(--space-2);
+  background: var(--color-veil); border: 0; border-radius: var(--radius-lg); cursor: pointer; }
+.veil-label { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--tap-target-min);
+  padding: 0 var(--space-5); border-radius: var(--radius-pill); border: 2px solid var(--color-accent-strong);
+  background: var(--color-accent-strong); color: var(--color-on-accent); font-size: var(--text-base); font-weight: 900;
+  box-shadow: var(--shadow-pop-sm); transition: transform var(--motion-fast) var(--ease), box-shadow var(--motion-fast) var(--ease); }
+.veil-label::after { content: "›"; font-size: var(--text-lg); line-height: 1; }
+.veil:hover .veil-label { filter: brightness(1.08); }
+.veil:active .veil-label { transform: translateY(3px); box-shadow: none; }
+
 /* 答えたあと */
 .feedback { border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); display: grid; gap: var(--space-2);
   background: var(--color-surface); border: 2px solid var(--color-border); scroll-margin-top: 72px; scroll-margin-bottom: calc(var(--run-bar-height) + var(--space-4)); }
