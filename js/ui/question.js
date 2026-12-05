@@ -1,0 +1,586 @@
+// @ts-check
+// 問題を解く画面（S03・S04）
+//   練習：1 問ずつ、選んだらすぐ正解と解説
+//   本番形式：1 回分 35 問・60 分。答えは最後まで出さず、採点して結果へ。途中は localStorage の jp:active に残す
+//   見直し：結果から、自分の答えと正解・解説を 1 問ずつ
+
+import { h, byId, icon, mmss, isTypingTarget, shortDate } from './dom.js';
+import { openDialog } from './dialog.js';
+import { toast } from './toast.js';
+import { inline, blocks, figure, overlayOpen, barRow } from './render.js';
+import * as nav from './nav.js';
+import * as bank from '../bank.js';
+import * as records from '../records.js';
+import { scoreExam, fmtScore, PASS_LINE } from '../score.js';
+
+export const EXAM_MS = 60 * 60 * 1000;
+const ACTIVE_KEY = 'jp:active';
+
+/**
+ * @typedef {Object} Run
+ * @property {'practice'|'exam'|'review'} kind
+ * @property {string} title
+ * @property {string[]} qids
+ * @property {number} i
+ * @property {Record<string, string>} answers   練習：この回で選んだもの／本番：今の選択／見直し：結果の答え
+ * @property {Record<string, boolean>} results  練習の正誤
+ * @property {string} from                      終わったら戻る画面
+ * @property {string} [examId]
+ * @property {number} [startedAt]
+ * @property {boolean} [askedTimeUp]
+ * @property {string} [sessionId]
+ */
+
+/** @type {Run|null} */
+let run = null;
+let timerId = 0;
+let resultBack = 'home';
+/** @type {{ choices?: HTMLElement, feedback?: HTMLElement, bar?: HTMLElement, timer?: HTMLElement, flag?: HTMLElement }} */
+let els = {};
+
+/** @param {unknown} e */
+const msg = (e) => (e instanceof Error ? e.message : String(e));
+
+// ---------------------------------------------------------------- 本番形式の途中（jp:active）
+
+/** @returns {{ examId: string, startedAt: number, answers: Record<string, string>, i: number, askedTimeUp: boolean }|null} */
+export function activeExam() {
+  try {
+    const v = JSON.parse(localStorage.getItem(ACTIVE_KEY) ?? 'null');
+    return v && typeof v.examId === 'string' && typeof v.startedAt === 'number' ? v : null;
+  } catch { return null; }
+}
+function saveActive() {
+  if (!run || run.kind !== 'exam') return;
+  try {
+    localStorage.setItem(ACTIVE_KEY, JSON.stringify({ examId: run.examId, startedAt: run.startedAt, answers: run.answers, i: run.i, askedTimeUp: !!run.askedTimeUp }));
+  } catch { /* 入らなくても、画面の中では続けられる */ }
+}
+export function discardActive() { localStorage.removeItem(ACTIVE_KEY); }
+
+// ---------------------------------------------------------------- 始める
+
+/** @param {string[]} qids @param {{ title?: string, from?: string }} [opts] */
+export function startPractice(qids, opts = {}) {
+  const list = qids.filter((id) => bank.ref(id));
+  if (!list.length) { toast('この範囲には問題がありません'); return; }
+  run = { kind: 'practice', title: opts.title ?? '練習', qids: list, i: 0, answers: {}, results: {}, from: opts.from ?? nav.current() };
+  enter();
+}
+
+/** @param {string} examId @param {string} [from] */
+export async function startExam(examId, from) {
+  const active = activeExam();
+  if (active) {
+    const t = bank.exam(active.examId)?.title ?? active.examId;
+    const v = await openDialog({
+      title: '途中の本番形式があります',
+      body: `${t} の本番形式が途中です。新しく始めると、途中の答えは消えます。`,
+      actions: [
+        { label: 'やめる', value: 'cancel', variant: 'ghost' },
+        { label: '新しく始める', value: 'new', variant: 'danger' },
+        { label: '続きから', value: 'resume', variant: 'primary', autofocus: true },
+      ],
+    });
+    if (v === 'resume') { resumeExam(from); return; }
+    if (v !== 'new') return;
+  }
+  const exam = bank.exam(examId);
+  if (!exam) { toast('この回の問題が見つかりません', { tone: 'danger' }); return; }
+  run = {
+    kind: 'exam', title: `${exam.title} 本番形式`, qids: bank.examQuestions(exam).map((q) => q.id), i: 0, answers: {}, results: {},
+    from: from ?? nav.current(), examId, startedAt: Date.now(), askedTimeUp: false,
+  };
+  saveActive();
+  enter();
+}
+
+/** @param {string} [from] */
+export function resumeExam(from) {
+  const a = activeExam();
+  const exam = a ? bank.exam(a.examId) : null;
+  if (!a || !exam) { discardActive(); toast('続きの本番形式が見つかりませんでした'); nav.refresh(); return; }
+  const qids = bank.examQuestions(exam).map((q) => q.id);
+  run = {
+    kind: 'exam', title: `${exam.title} 本番形式`, qids, i: Math.max(0, Math.min(qids.length - 1, a.i ?? 0)),
+    answers: a.answers ?? {}, results: {}, from: from ?? nav.current(), examId: a.examId, startedAt: a.startedAt, askedTimeUp: !!a.askedTimeUp,
+  };
+  enter();
+}
+
+/** 結果の画面から、1 問ずつ見直す @param {string} sessionId @param {number} [i] */
+export function openReview(sessionId, i = 0) {
+  const s = records.session(sessionId);
+  const exam = s ? bank.exam(s.exam_id) : null;
+  if (!s || !exam) return;
+  run = {
+    kind: 'review', title: `${exam.title} の見直し`, qids: bank.examQuestions(exam).map((q) => q.id), i,
+    answers: { ...s.answers }, results: {}, from: resultBack, sessionId,
+  };
+  enter();
+}
+
+function enter() {
+  nav.show('run');
+  draw();
+  window.clearInterval(timerId);
+  if (run?.kind === 'exam') { tick(); timerId = window.setInterval(tick, 1000); }
+}
+
+/** @param {string} [to] */
+function exit(to) {
+  window.clearInterval(timerId);
+  const from = run?.from ?? 'home';
+  run = null;
+  els = {};
+  byId('screen-run').replaceChildren();
+  nav.show(to ?? (from === 'run' ? 'home' : from));
+}
+
+// ---------------------------------------------------------------- 描く
+
+function draw() {
+  if (!run) return;
+  const host = byId('screen-run');
+  const r = bank.ref(run.qids[run.i]);
+  if (!r) {
+    host.replaceChildren(topBar(), h('div', { class: 'empty' }, h('p', { class: 'empty-title', text: 'この問題が見つかりません' }), h('p', { text: '問題集が入れ替わったかもしれません。' })));
+    return;
+  }
+  els.choices = choicesView(r.q);
+  els.feedback = feedbackView(r);
+  els.bar = runBar();
+  host.replaceChildren(topBar(), questionView(r), els.choices, els.feedback, els.bar);
+  window.scrollTo(0, 0);
+}
+
+function topBar() {
+  const r = /** @type {Run} */ (run);
+  const qid = r.qids[r.i];
+  const close = h('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'aria-label': r.kind === 'exam' ? '中断する' : '閉じる', onclick: onClose }, icon('close', 20));
+  els.timer = r.kind === 'exam' ? h('span', { class: 'timer', role: 'timer' }) : undefined;
+  els.flag = h('button', {
+    type: 'button', class: 'btn btn-ghost btn-sm flag-btn', 'aria-pressed': String(records.isFlagged(qid)),
+    'aria-label': '見直し印', title: '見直し印', onclick: onFlag,
+  }, icon('flag', 20));
+  return h('div', { class: 'run-top' },
+    close,
+    h('div', { class: 'run-title' }, r.title),
+    h('span', { class: 'run-pos' }, `${r.i + 1}/${r.qids.length}`),
+    els.timer ?? null,
+    els.flag);
+}
+
+/** @param {import('../bank.js').QRef} r */
+function questionView({ exam, group, q }) {
+  const parts = [];
+  parts.push(h('div', { class: 'q-where' },
+    h('span', { class: 'badge' }, exam.title),
+    h('span', { class: 'badge' }, `大問${group.no} ${bank.GROUP_LABELS[group.no] ?? ''}`),
+    h('span', { class: 'badge' }, bank.CATEGORIES[q.cat] ?? q.cat),
+    run?.kind === 'practice' ? lastBadge(q.id) : null));
+  if (group.instruction) parts.push(h('p', { class: 'q-instruction' }, ...inline(group.instruction)));
+  parts.push(...contextView(group, q));
+  if (q.lead?.length) parts.push(h('div', { class: 'q-text story' }, ...blocks(q.lead)));
+  parts.push(h('div', { class: 'q-text' },
+    h('p', { class: 'q-stem' }, h('span', { class: 'q-no' }, `問${q.no}`), ' ', ...inline(q.stem)),
+    ...blocks(q.body),
+    q.statements?.length
+      ? h('ul', { class: 'statements' }, q.statements.map((s) => h('li', {}, h('b', {}, s.k), h('span', {}, ...inline(s.t)))))
+      : null));
+  if (q.choiceFig && q.choiceFig !== 'inbody') parts.push(figure(q.choiceFig, '選択肢の図'));
+  return h('div', { class: 'stack' }, ...parts);
+}
+
+/** @param {string} qid */
+function lastBadge(qid) {
+  const s = records.qstat(qid);
+  if (!s) return h('span', { class: 'badge' }, 'はじめて');
+  return h('span', { class: `badge ${s.last ? 'badge-ok' : 'badge-ng'}` }, `前回${s.last ? '○' : '×'}（${s.ok}/${s.n}）`);
+}
+
+/**
+ * 大問の本文（ケースの話・資料）と、前の問題までの続きの話
+ * @param {import('../bank.js').Group} group @param {import('../bank.js').Question} q
+ */
+function contextView(group, q) {
+  if (group.no === 5) {
+    const src = group.intro.filter((b) => b.type === 'p').map((b) => /** @type {{ text: string }} */ (b).text).join(' ');
+    return [h('p', { class: 'notice' },
+      '新聞記事の本文は、著作権のため公式 PDF にも載っていません。設問と選択肢から考えよう。',
+      src ? h('br') : null, src ? h('small', { class: 'muted' }, src) : null)];
+  }
+  const idx = group.questions.indexOf(q);
+  const ctx = [...group.intro, ...group.questions.slice(0, Math.max(0, idx)).flatMap((x) => x.lead ?? [])];
+  if (!ctx.length) return [];
+  if (group.no === 6 && idx > 0) {
+    return [h('details', { class: 'context' }, h('summary', {}, 'これまでの話を読む'), h('div', { class: 'q-text' }, ...blocks(ctx)))];
+  }
+  return [h('div', { class: `q-text${group.no === 6 ? ' story' : ''}` }, ...blocks(ctx))];
+}
+
+/** @param {import('../bank.js').Question} q */
+function choicesView(q) {
+  const r = /** @type {Run} */ (run);
+  const chosen = r.answers[q.id] ?? null;
+  const reveal = r.kind === 'review' || (r.kind === 'practice' && chosen != null);
+  const kOnly = !!q.choiceFig;
+  const head = q.table?.head ?? [];
+  const items = q.table
+    ? q.table.rows.map((x) => ({ k: x.k, t: '', cells: x.cells }))
+    : q.choices.map((c) => ({ k: c.k, t: c.t, cells: /** @type {string[]|null} */ (null) }));
+  return h('div', { class: `choices${kOnly ? ' choices-k-only' : ''}${reveal ? ' is-done' : ''}`, role: 'group', 'aria-label': '選択肢' },
+    items.map((c, n) => {
+      const isAns = c.k === q.answer;
+      const mark = reveal ? (isAns ? ' is-correct' : c.k === chosen ? ' is-wrong' : '') : '';
+      return h('button', {
+        type: 'button', class: `choice${mark}`, dataset: { k: c.k },
+        'aria-pressed': reveal ? null : String(chosen === c.k), 'aria-disabled': reveal ? 'true' : null,
+        'aria-keyshortcuts': String(n + 1), onclick: () => choose(c.k),
+      },
+      h('span', { class: 'choice-k' }, c.k),
+      kOnly ? null : c.cells
+        ? h('span', { class: 'choice-t choice-cells' }, c.cells.map((v, j) =>
+          h('span', { class: `cell${v === '正' ? ' is-sei' : v === '誤' ? ' is-go' : ''}` }, h('small', {}, head[j] ?? ''), h('b', {}, ...inline(v)))))
+        : h('span', { class: 'choice-t' }, ...inline(c.t)),
+      reveal && isAns ? h('span', { class: 'sr-only' }, '（正解）') : null,
+      reveal && !isAns && c.k === chosen ? h('span', { class: 'sr-only' }, '（あなたの答え）') : null);
+    }));
+}
+
+/** @param {import('../bank.js').QRef} ref */
+function feedbackView({ q }) {
+  const r = /** @type {Run} */ (run);
+  const chosen = r.answers[q.id] ?? null;
+  const show = r.kind === 'review' || (r.kind === 'practice' && chosen != null);
+  if (!show) return h('div', { hidden: true });
+  const ok = chosen === q.answer;
+  const head = chosen == null ? `答えていません。正解は ${q.answer}` : ok ? '正解！' : `ざんねん… 正解は ${q.answer}`;
+  return h('div', { class: `feedback ${ok ? 'is-ok' : 'is-ng'}`, tabindex: '-1' },
+    h('p', { class: 'feedback-head' }, head),
+    r.kind === 'review' && chosen && !ok ? h('p', { class: 'note' }, `あなたの答え：${chosen}`) : null,
+    q.explanation
+      ? h('p', { class: 'explanation', text: q.explanation })
+      : h('p', { class: 'muted', text: '解説はまだありません（あとで足します）。' }),
+    q.explanation ? h('p', { class: 'note', text: 'Claude が書いた解説です（公式の解説ではありません）。' }) : null);
+}
+
+function runBar() {
+  const r = /** @type {Run} */ (run);
+  const last = r.i >= r.qids.length - 1;
+  const answeredHere = r.answers[r.qids[r.i]] != null;
+  const prev = h('button', { type: 'button', class: 'btn', disabled: r.i === 0, 'aria-keyshortcuts': 'ArrowLeft', onclick: () => go(r.i - 1) }, '← 前');
+  const grid = h('button', { type: 'button', class: 'btn btn-grid', 'aria-label': '問題の一覧', title: '問題の一覧', onclick: openGrid }, icon('grid', 20));
+  let label = '次へ →';
+  let primary = r.kind === 'practice' && answeredHere;
+  /** @type {() => void} */
+  let fn = () => go(r.i + 1);
+  if (last) {
+    primary = true;
+    if (r.kind === 'exam') { label = '採点へ'; fn = () => { confirmFinish(); }; }
+    else if (r.kind === 'practice') { label = 'おわる'; fn = () => { endPractice(); }; }
+    else { label = '結果へ'; fn = () => showResult(r.sessionId ?? ''); }
+  }
+  const next = h('button', { type: 'button', class: `btn${primary ? ' btn-primary' : ''}`, 'aria-keyshortcuts': 'ArrowRight', onclick: fn }, label);
+  return h('div', { class: 'run-bar' }, h('div', { class: 'run-bar-inner' }, prev, grid, next));
+}
+
+// ---------------------------------------------------------------- 操作
+
+/** @param {number} i */
+function go(i) {
+  if (!run) return;
+  run.i = Math.max(0, Math.min(run.qids.length - 1, i));
+  saveActive();
+  draw();
+}
+
+/** @param {string} k */
+async function choose(k) {
+  if (!run) return;
+  const r = bank.ref(run.qids[run.i]);
+  if (!r) return;
+  const q = r.q;
+  if (run.kind === 'review') return;
+  if (run.kind === 'practice') {
+    if (run.answers[q.id] != null) return;
+    const correct = k === q.answer;
+    run.answers[q.id] = k;
+    run.results[q.id] = correct;
+    refreshAnswer(r, k);
+    try {
+      await records.addAttempts([{ qid: q.id, choice: k, correct, mode: 'practice' }]);
+    } catch (e) {
+      toast(`記録を保存できませんでした：${msg(e)}`, { tone: 'danger' });
+    }
+    return;
+  }
+  run.answers[q.id] = k;
+  saveActive();
+  refreshAnswer(r, k);
+}
+
+/** 選択肢・答え合わせ・下の帯だけ描き直す（問題文や図は描き直さない＝画面が跳ねない） @param {import('../bank.js').QRef} r @param {string} k */
+function refreshAnswer(r, k) {
+  const c = choicesView(r.q); els.choices?.replaceWith(c); els.choices = c;
+  const f = feedbackView(r); els.feedback?.replaceWith(f); els.feedback = f;
+  const b = runBar(); els.bar?.replaceWith(b); els.bar = b;
+  if (!f.hidden) {
+    f.focus({ preventScroll: true });
+    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    f.scrollIntoView({ block: 'nearest', behavior: smooth ? 'smooth' : 'auto' });
+  } else {
+    /** @type {HTMLElement|null} */ (c.querySelector(`[data-k="${k}"]`))?.focus();
+  }
+}
+
+async function onFlag() {
+  if (!run) return;
+  const qid = run.qids[run.i];
+  try {
+    const on = await records.toggleFlag(qid);
+    els.flag?.setAttribute('aria-pressed', String(on));
+    toast(on ? '見直し印をつけたよ' : '見直し印を外したよ', { ms: 1500 });
+  } catch (e) {
+    toast(`保存できませんでした：${msg(e)}`, { tone: 'danger' });
+  }
+}
+
+async function onClose() {
+  if (!run) return;
+  if (run.kind === 'exam') {
+    const v = await openDialog({
+      title: '本番形式を中断する？',
+      body: '答えはこの端末に残るので、ホームの「続きから」で再開できるよ（時間は止まらずに進むよ）。',
+      actions: [
+        { label: '答えを消してやめる', value: 'discard', variant: 'danger' },
+        { label: '中断する', value: 'pause' },
+        { label: '続ける', value: 'stay', variant: 'primary', autofocus: true },
+      ],
+    });
+    if (v === 'pause') { saveActive(); exit(); }
+    else if (v === 'discard') { discardActive(); exit(); }
+    return;
+  }
+  if (run.kind === 'review') { showResult(run.sessionId ?? ''); return; }
+  exit();
+}
+
+async function openGrid() {
+  if (!run) return;
+  const r = run;
+  let jump = -1;
+  const grid = h('div', { class: 'qgrid' });
+  let lastGroup = '';
+  r.qids.forEach((qid, n) => {
+    const ref = bank.ref(qid);
+    if (r.kind !== 'practice' && ref) {
+      const key = `${ref.exam.id}-${ref.group.no}`;
+      if (key !== lastGroup) { lastGroup = key; grid.append(h('div', { class: 'qgrid-group' }, `大問${ref.group.no} ${bank.GROUP_LABELS[ref.group.no] ?? ''}`)); }
+    }
+    const a = r.answers[qid];
+    let cls = 'qcell';
+    let state = '';
+    if (r.kind === 'exam') { if (a) { cls += ' is-answered'; state = '答えた'; } else state = 'まだ'; }
+    else if (r.kind === 'practice') { if (qid in r.results) { cls += r.results[qid] ? ' is-ok' : ' is-ng'; state = r.results[qid] ? '正解' : '不正解'; } }
+    else if (ref) { const ok = a === ref.q.answer; cls += ok ? ' is-ok' : ' is-ng'; state = ok ? '正解' : '不正解'; }
+    if (n === r.i) cls += ' is-current';
+    const flagged = records.isFlagged(qid);
+    if (flagged) cls += ' is-flag';
+    grid.append(h('button', {
+      type: 'button', class: cls, 'aria-current': n === r.i ? 'true' : null,
+      'aria-label': `${n + 1}問目${state ? `・${state}` : ''}${flagged ? '・見直し印' : ''}`,
+      onclick: (/** @type {Event} */ e) => { jump = n; /** @type {HTMLElement} */ (e.currentTarget).closest('dialog')?.close(); },
+    }, String(n + 1)));
+  });
+  const left = r.qids.filter((q) => !r.answers[q]).length;
+  const legend = r.kind === 'exam'
+    ? h('p', { class: 'note' }, `まだ答えていない問題：${left} 問。オレンジ＝答えた、黄色の点＝見直し印。`)
+    : h('p', { class: 'note' }, '緑＝正解、赤＝不正解、黄色の点＝見直し印。');
+  const v = await openDialog({
+    title: '問題の一覧',
+    content: h('div', { class: 'stack' }, legend, grid),
+    actions: r.kind === 'exam'
+      ? [{ label: '閉じる', value: 'close' }, { label: '採点する', value: 'finish', variant: 'primary' }]
+      : [{ label: '閉じる', value: 'close', autofocus: true }],
+  });
+  if (jump >= 0) go(jump);
+  else if (v === 'finish') confirmFinish();
+}
+
+async function endPractice() {
+  if (!run) return;
+  const r = run;
+  const done = Object.keys(r.results);
+  const ok = done.filter((k) => r.results[k]).length;
+  const wrong = done.filter((k) => !r.results[k]);
+  /** @type {import('./dialog.js').DialogAction[]} */
+  const actions = [{ label: '続ける', value: 'stay', variant: 'ghost' }, { label: 'おわる', value: 'end', autofocus: !wrong.length }];
+  if (wrong.length) actions.push({ label: `間違えた ${wrong.length} 問をもう一度`, value: 'again', variant: 'primary', autofocus: true });
+  const v = await openDialog({
+    title: '練習おつかれさま',
+    body: done.length ? `${done.length} 問中 ${ok} 問正解（${Math.round((ok / done.length) * 100)}%）` : 'まだ 1 問も答えていないよ。',
+    actions,
+  });
+  if (v === 'again') startPractice(wrong, { title: '間違えた問題をもう一度', from: r.from });
+  else if (v === 'end') exit();
+}
+
+async function confirmFinish() {
+  if (!run || run.kind !== 'exam') return;
+  const r = run;
+  const left = r.qids.filter((q) => !r.answers[q]).length;
+  const v = await openDialog({
+    title: '採点する？',
+    body: left ? `まだ答えていない問題が ${left} 問あるよ。` : `${r.qids.length} 問ぜんぶ答えたね。`,
+    actions: [{ label: '戻る', value: 'back' }, { label: '採点する', value: 'ok', variant: 'primary', autofocus: true }],
+  });
+  if (v === 'ok') await finishExam();
+}
+
+async function finishExam() {
+  if (!run || run.kind !== 'exam' || !run.examId) return;
+  const r = run;
+  const exam = bank.exam(r.examId ?? '');
+  if (!exam) return;
+  const answers = { ...r.answers };
+  const res = scoreExam(exam, answers);
+  const sessionId = records.uuid();
+  const finished = Date.now();
+  const startedAt = r.startedAt ?? finished;
+  const at = new Date(finished).toISOString();
+  try {
+    await records.addAttempts(bank.examQuestions(exam).map((q) => ({
+      qid: q.id, choice: answers[q.id] ?? null, correct: answers[q.id] === q.answer, mode: /** @type {'exam'} */ ('exam'), sessionId, at,
+    })));
+    await records.addSession({
+      id: sessionId, exam_id: exam.id, started_at: new Date(startedAt).toISOString(), finished_at: at,
+      score: res.score, correct: res.correct, total: res.total, timed_out: finished - startedAt > EXAM_MS, answers,
+    });
+  } catch (e) {
+    toast(`結果を保存できませんでした：${msg(e)}`, { tone: 'danger' });
+    return;
+  }
+  window.clearInterval(timerId);
+  discardActive();
+  showResult(sessionId, r.from);
+}
+
+function tick() {
+  if (!run || run.kind !== 'exam' || !els.timer) return;
+  const left = (run.startedAt ?? Date.now()) + EXAM_MS - Date.now();
+  if (left > 0) {
+    els.timer.textContent = `残り ${mmss(Math.ceil(left / 1000))}`;
+    els.timer.className = `timer${left < 5 * 60 * 1000 ? ' is-low' : ''}`;
+    return;
+  }
+  els.timer.textContent = `時間切れ +${mmss(-left / 1000)}`;
+  els.timer.className = 'timer is-over';
+  if (!run.askedTimeUp) {
+    run.askedTimeUp = true;
+    saveActive();
+    timeUp();
+  }
+}
+
+async function timeUp() {
+  const v = await openDialog({
+    title: '60分たったよ',
+    body: '本番ならここで終わり。採点する？（このまま続けて解くこともできるよ）',
+    actions: [{ label: '続ける', value: 'stay' }, { label: '採点する', value: 'finish', variant: 'primary', autofocus: true }],
+  });
+  if (v === 'finish') await finishExam();
+}
+
+// ---------------------------------------------------------------- 結果（S04）
+
+/** @param {string} sessionId @param {string} [from] */
+export function showResult(sessionId, from) {
+  window.clearInterval(timerId);
+  if (from) resultBack = from === 'run' ? 'home' : from;
+  run = null;
+  els = {};
+  nav.show('run');
+  const host = byId('screen-run');
+  const back = () => { byId('screen-run').replaceChildren(); nav.show(resultBack); };
+  const top = h('div', { class: 'run-top' },
+    h('button', { type: 'button', class: 'btn btn-ghost btn-sm', 'aria-label': '閉じる', onclick: back }, icon('close', 20)),
+    h('div', { class: 'run-title' }, '本番形式の結果'));
+  const s = records.session(sessionId);
+  const exam = s ? bank.exam(s.exam_id) : null;
+  if (!s || !exam) {
+    host.replaceChildren(top, h('div', { class: 'empty' }, h('p', { class: 'empty-title', text: '結果が見つかりません' }),
+      h('p', { text: s ? 'この回の問題が端末にありません。データの画面で問題集を取り込むか、同期してね。' : '' })));
+    return;
+  }
+  const res = scoreExam(exam, s.answers);
+  const pass = s.score >= PASS_LINE;
+  const used = Math.max(0, Date.parse(s.finished_at) - Date.parse(s.started_at)) / 1000;
+  const gap = Math.round((PASS_LINE - s.score) * 10) / 10;
+
+  const scoreBox = h('section', { class: 'panel' },
+    h('div', { class: `score ${pass ? 'is-pass' : 'is-fail'}` },
+      h('p', { class: 'muted' }, `${exam.title}・${shortDate(s.finished_at)}`),
+      h('p', { class: 'score-num' }, fmtScore(s.score), h('small', {}, ' 点')),
+      h('p', { class: 'score-line' }, pass ? `合格ライン（${PASS_LINE}点）を超えたよ！` : `合格ライン（${PASS_LINE}点）まで、あと ${fmtScore(gap)} 点`),
+      h('p', { class: 'muted' }, `正解 ${s.correct}/${s.total} 問・かかった時間 ${mmss(used)}${s.timed_out ? '（60分を過ぎて採点）' : ''}`)),
+    h('p', { class: 'note', text: '点は目安です。公式は 1 問ごとの配点を出していないので、分野ごとの配点を正解の割合で分けて計算しています。' }));
+
+  const cats = h('section', { class: 'panel' }, h('h2', {}, '分野ごと'),
+    ...Object.keys(res.byCat).sort().map((k) => {
+      const c = res.byCat[k];
+      const pts = exam.scoring?.[k]?.points;
+      return barRow(bank.CATEGORIES[k] ?? k, c.ok, c.n, `${c.ok}/${c.n}問${pts ? `（${pts}点分）` : ''}`);
+    }));
+
+  const groups = h('section', { class: 'panel' }, h('h2', {}, '大問ごと'),
+    ...exam.groups.map((g) => {
+      const ok = g.questions.filter((q) => s.answers[q.id] === q.answer).length;
+      return barRow(`${g.no} ${bank.GROUP_LABELS[g.no] ?? ''}`, ok, g.questions.length, `${ok}/${g.questions.length}`);
+    }));
+
+  const grid = h('div', { class: 'qgrid' });
+  const wrongIds = [];
+  let n = 0;
+  for (const g of exam.groups) {
+    grid.append(h('div', { class: 'qgrid-group' }, `大問${g.no} ${bank.GROUP_LABELS[g.no] ?? ''}`));
+    for (const q of g.questions) {
+      const idx = n++;
+      const ok = s.answers[q.id] === q.answer;
+      if (!ok) wrongIds.push(q.id);
+      grid.append(h('button', {
+        type: 'button', class: `qcell ${ok ? 'is-ok' : 'is-ng'}`, 'aria-label': `${idx + 1}問目・${ok ? '正解' : '不正解'}`,
+        onclick: () => openReview(s.id, idx),
+      }, String(idx + 1)));
+    }
+  }
+  const list = h('section', { class: 'panel' }, h('h2', {}, '1 問ずつ見直す'), h('p', { class: 'note', text: '番号を押すと、自分の答え・正解・解説が見られるよ。' }), grid);
+
+  const actions = h('div', { class: 'stack' },
+    wrongIds.length
+      ? h('button', { type: 'button', class: 'btn btn-primary btn-lg', onclick: () => startPractice(wrongIds, { title: `${exam.title} の間違い`, from: resultBack }) }, `間違えた ${wrongIds.length} 問を練習する`)
+      : null,
+    h('button', { type: 'button', class: 'btn btn-lg', onclick: () => openReview(s.id, 0) }, '1 問目から見直す'),
+    h('button', { type: 'button', class: 'btn btn-ghost', onclick: back }, 'もどる'));
+
+  host.replaceChildren(top, scoreBox, cats, groups, list, actions);
+  window.scrollTo(0, 0);
+}
+
+// ---------------------------------------------------------------- キー操作（PC）：1〜4 で選ぶ、← → で前・次
+
+document.addEventListener('keydown', (e) => {
+  if (!run || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (isTypingTarget(e.target) || overlayOpen() || byId('screen-run').hidden) return;
+  if (/^[1-4]$/.test(e.key)) {
+    const r = bank.ref(run.qids[run.i]);
+    if (!r) return;
+    const keys = r.q.table ? r.q.table.rows.map((x) => x.k) : r.q.choices.map((x) => x.k);
+    const k = keys[Number(e.key) - 1];
+    if (k) { e.preventDefault(); choose(k); }
+  } else if (e.key === 'ArrowRight' && run.i < run.qids.length - 1) {
+    e.preventDefault(); go(run.i + 1);
+  } else if (e.key === 'ArrowLeft' && run.i > 0) {
+    e.preventDefault(); go(run.i - 1);
+  }
+});
