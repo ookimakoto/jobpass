@@ -37,10 +37,13 @@
   /* 文字（Higure Web = ひぐれゴシック。css/fonts.css） */
   --font-sans: "Higure Web", "Hiragino Maru Gothic ProN", "Hiragino Sans", "Yu Gothic UI", Meiryo, system-ui, sans-serif;
   --font-mono: ui-monospace, Consolas, monospace;
+  /* 数字の幅がそろう字体（残り時間・何問目）。iPhone は SF Pro Rounded、Windows は Segoe UI。日本語の字はひぐれゴシックになる */
+  --font-num: ui-rounded, "SF Pro Rounded", "Segoe UI", var(--font-sans);
   --text-xs: 12px;      --leading-xs: 16px;
   --text-sm: 14px;      --leading-sm: 20px;
   --text-base: 16px;    --leading-base: 24px;
-  --text-q: 16px;       --leading-q: 27px;      /* 問題文（長い文を読むので行間を広めに） */
+  /* 問題文・選択肢・解説。iPhone の本文の標準の大きさ（17pt）に合わせ、長い文を読むので行間は 1.7 倍（2026-12-06。前は 16px・27px） */
+  --text-q: 17px;       --leading-q: 29px;
   --text-lg: 20px;      --leading-lg: 30px;
   --text-xl: 28px;      --leading-xl: 36px;
   --text-display: 40px; --leading-display: 48px;
@@ -80,7 +83,7 @@
 
 /* 文字を大きくする設定（データの画面） */
 :root[data-font="large"] {
-  --text-q: 18px;       --leading-q: 30px;
+  --text-q: 19px;       --leading-q: 32px;
 }
 
 /* 動きを減らす設定の人には、アニメーションをなくす */

@@ -4,7 +4,7 @@
 // 消すのも自分の名前（jp-v… と jpfonts-…）だけ。単語カードの Service Worker は wc- と fonts- で始まる名前を消すので、その名前は使わない。
 // Supabase など外への通信には手を出さない。問題集はここには入らない（IndexedDB に入る）。
 
-const VERSION = 'jp-v0.1.1';
+const VERSION = 'jp-v0.1.2';
 // フォントは大きいので版ごとに取り直さない。使った分だけ別の入れ物に入れておく
 const FONT_CACHE = 'jpfonts-1';
 const FILES = [

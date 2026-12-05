@@ -227,7 +227,8 @@ function contextView(group, q) {
  * 選択肢の欄。答えが出ているとき（練習で答えたあと・見直し）は、上に半透明の幕をかけて、幕のどこを押しても次の問題へ
  * （2026-12-05 ユーザーの希望。単語カードのクイズと同じ動き）。本番形式は採点まで選び直せるので、幕は出さない。
  * 幕そのものを 1 つのボタンにして、キーボード（Enter・Space）と読み上げでも使えるようにする。
- * ラベルは選択肢の下に出す（選択肢の文が長いので、単語カードのようにまん中に置くと文が隠れる）
+ * 選択肢の下に「正解！／ざんねん…」と「次の問題へ ›」を並べる（選択肢の文が長いので、単語カードのようにまん中に置くと文が隠れる）。
+ * 答えたときに画面を動かさなくても、押した所のすぐ下で結果がわかるように（2026-12-06：文が動いて読みにくい、と言われた）
  * @param {import('../bank.js').Question} q
  */
 function choicesView(q) {
@@ -238,8 +239,13 @@ function choicesView(q) {
   if (!reveal) return h('div', { class: 'choice-area' }, group);
   veilAt = performance.now();
   const step = nextStep();
+  const ok = chosen === q.answer;
+  // 結果の文は下の答え合わせの欄にもあり、フォーカスはそちらに移すので、読み上げでは読まない（幕の名前は「次の問題へ」だけ）
+  const result = h('span', { class: `veil-result ${ok ? 'is-ok' : 'is-ng'}`, 'aria-hidden': 'true' },
+    chosen == null ? `正解は ${q.answer}` : ok ? '正解！' : `ざんねん… 正解は ${q.answer}`);
   return h('div', { class: 'choice-area has-veil' }, group,
-    h('button', { type: 'button', class: 'veil', onclick: onVeilClick }, h('span', { class: 'veil-label' }, step.last ? step.label : '次の問題へ')));
+    h('button', { type: 'button', class: 'veil', onclick: onVeilClick },
+      h('span', { class: 'veil-strip' }, result, h('span', { class: 'veil-label' }, step.last ? step.label : '次の問題へ'))));
 }
 
 /** @param {import('../bank.js').Question} q @param {string|null} chosen @param {boolean} reveal */
@@ -356,18 +362,18 @@ async function choose(k) {
   refreshAnswer(r, k);
 }
 
-/** 選択肢・答え合わせ・下の帯だけ描き直す（問題文や図は描き直さない＝画面が跳ねない） @param {import('../bank.js').QRef} r @param {string} k */
+/**
+ * 選択肢・答え合わせ・下の帯だけ描き直す（問題文や図は描き直さない＝画面が跳ねない）。
+ * 答えても画面は動かさない（前は解説まで自動でゆっくり動かしていたが、iPhone で文が動いて読みにくかった。2026-12-06）。
+ * 結果は選択肢の色と、すぐ下の「正解！／ざんねん…」でわかる。解説は自分で下へ動かして読む
+ * @param {import('../bank.js').QRef} r @param {string} k
+ */
 function refreshAnswer(r, k) {
   const c = choicesView(r.q); els.choices?.replaceWith(c); els.choices = c;
   const f = feedbackView(r); els.feedback?.replaceWith(f); els.feedback = f;
   const b = runBar(); els.bar?.replaceWith(b); els.bar = b;
-  if (!f.hidden) {
-    f.focus({ preventScroll: true });
-    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    f.scrollIntoView({ block: 'nearest', behavior: smooth ? 'smooth' : 'auto' });
-  } else {
-    /** @type {HTMLElement|null} */ (c.querySelector(`[data-k="${k}"]`))?.focus();
-  }
+  if (!f.hidden) f.focus({ preventScroll: true });
+  else /** @type {HTMLElement|null} */ (c.querySelector(`[data-k="${k}"]`))?.focus({ preventScroll: true });
 }
 
 async function onFlag() {

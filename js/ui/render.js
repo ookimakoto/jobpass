@@ -45,7 +45,9 @@ export function blocks(list) {
 
 /** 図（タップで拡大） @param {string} id @param {string} [label] */
 export function figure(id, label = '図') {
-  const img = /** @type {HTMLImageElement} */ (h('img', { class: 'fig', alt: label, decoding: 'async' }));
+  // 幅と高さを先に書いておくと、絵を読み込む前から同じ縦横の比の場所が空く（読み込んだときに、下の文や選択肢がずれない）
+  const size = bank.figureSize(id);
+  const img = /** @type {HTMLImageElement} */ (h('img', { class: 'fig', alt: label, decoding: 'async', width: size?.[0], height: size?.[1] }));
   const btn = h('button', { type: 'button', class: 'fig-btn', 'aria-label': `${label}を大きく見る`, onclick: () => zoom(id, label) },
     img, h('small', { class: 'row' }, icon('zoom', 14), 'タップで拡大'));
   bank.figureUrl(id).then((url) => {

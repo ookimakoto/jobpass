@@ -29,6 +29,7 @@ import * as db from './db.js';
  * @property {string} generated
  * @property {{ id: string, rev: string }[]} exams
  * @property {Record<string, string>} figs  図の id → 印
+ * @property {Record<string, [number, number]>} [dims]  図の id → [幅, 高さ]（図を出す前に場所を空けておき、読み込んだときに文がずれないように）
  * @property {boolean} pendingUpload  この端末で取り込んで、まだサーバーに送っていない
  * @property {string} updatedAt
  */
@@ -58,7 +59,34 @@ export async function load() {
   const meta = /** @type {BankMeta|undefined} */ (await db.get('bank:meta'));
   if (!meta?.exams?.length) { setExams(null, []); return; }
   const exams = /** @type {(Exam|undefined)[]} */ (await db.getMany(meta.exams.map((e) => `exam:${e.id}`)));
+  await fillDims(meta);
   setExams(meta, exams.filter((e) => !!e).map((e) => /** @type {Exam} */ (e)));
+}
+
+/**
+ * 図の大きさ（dims）が meta にない図があれば、図を読んで足し、meta を保存し直す。
+ * 0.1.1 までに取り込んだ端末は dims を持っていないので、最初の 1 回だけ図をぜんぶ読む
+ * @param {BankMeta} meta
+ */
+async function fillDims(meta) {
+  const missing = Object.keys(meta.figs ?? {}).filter((id) => !meta.dims?.[id]);
+  if (!missing.length) return;
+  const figs = /** @type {(Figure|undefined)[]} */ (await db.getMany(missing.map((id) => `fig:${id}`)));
+  const dims = { ...meta.dims };
+  missing.forEach((id, i) => { const f = figs[i]; if (f && f.w > 0 && f.h > 0) dims[id] = [f.w, f.h]; });
+  meta.dims = dims;
+  try { await db.set('bank:meta', meta); } catch { /* 保存できなくても、この起動の間は使える */ }
+}
+
+/** 図の大きさ [幅, 高さ]（わからなければ null） @param {string} id */
+export function figureSize(id) { return st.meta?.dims?.[id] ?? null; }
+
+/** @param {Record<string, Figure>} figures @returns {Record<string, [number, number]>} */
+function dimsOf(figures) {
+  /** @type {Record<string, [number, number]>} */
+  const out = {};
+  for (const [id, f] of Object.entries(figures)) if (f.w > 0 && f.h > 0) out[id] = [f.w, f.h];
+  return out;
 }
 
 /** @param {BankMeta|null} meta @param {Exam[]} exams */
@@ -163,6 +191,7 @@ export async function save(v, opts = {}) {
     generated: v.generated,
     exams: v.exams.map((e) => ({ id: e.id, rev: e.rev ?? '' })),
     figs: Object.fromEntries(Object.entries(v.figures).map(([id, f]) => [id, f.rev ?? ''])),
+    dims: dimsOf(v.figures),
     pendingUpload: !opts.fromServer,
     updatedAt: new Date().toISOString(),
   };
@@ -184,7 +213,7 @@ export async function markUploaded() {
  * @param {{ generated: string, exams: Exam[], figures: Record<string, Figure>, removeExamIds?: string[] }} v
  */
 export async function mergeFromServer(v) {
-  const cur = st.meta ?? { generated: '', exams: [], figs: {}, pendingUpload: false, updatedAt: '' };
+  const cur = st.meta ?? { generated: '', exams: [], figs: {}, dims: {}, pendingUpload: false, updatedAt: '' };
   /** @type {[string, any][]} */
   const entries = [];
   const examRevs = new Map(cur.exams.map((e) => [e.id, e.rev]));
@@ -198,7 +227,7 @@ export async function mergeFromServer(v) {
   const meta = {
     generated: v.generated || cur.generated,
     exams: order.map((id) => ({ id, rev: examRevs.get(id) ?? '' })),
-    figs, pendingUpload: false, updatedAt: new Date().toISOString(),
+    figs, dims: { ...cur.dims, ...dimsOf(v.figures) }, pendingUpload: false, updatedAt: new Date().toISOString(),
   };
   entries.push(['bank:meta', meta]);
   await db.setMany(entries, (v.removeExamIds ?? []).map((id) => `exam:${id}`));
